@@ -1,239 +1,122 @@
-# xarm_ros2 模块使用指南
+# ROS 2 统一启动与可视化控制
 
----
+以下命令从 SDK 根目录开始。ROS 控制和主从遥操会访问硬件，不要让它们同时控制同一条机械臂。
 
-## 目录
+## 首次编译
 
-1. [启动前准备](#1-启动前准备)
-2. [启动命令](#2-启动命令)
-3. [常用 launch 参数详解](#3-常用-launch-参数详解)
-4. [启动后状态检查](#4-启动后状态检查)
-5. [运动控制命令](#5-运动控制命令)
-6. [常见问题排查](#6-常见问题排查)
-
----
-
-## 1. 启动前准备
-
-### 1.1 脚本位置
-
-```
-publish/modules/src/xarm_ros2/start_xarm_ros2.sh
-```
-
-### 1.2 编译（如果没有预编译产物）
-
-如果你拿到的是源码包，需要先编译：
+先按 SDK 安装说明完成 ROS Humble、rosdep 依赖及 yaml-cpp 0.8 安装。
 
 ```bash
-cd /path/to/publish/modules
 source /opt/ros/humble/setup.bash
-export XARM_SDK_ROOT=/path/to/publish/xarm_can/package
-
-colcon build \
-  --base-paths src/xarm_ros2 src/xarm_description \
-  --cmake-args -DXARM_SDK_ROOT=$XARM_SDK_ROOT
+cd publish/modules
+export XARM_SDK_ROOT="$(realpath ../xarm_can/package)"
+colcon build --base-paths src/xarm_ros2 src/xarm_description \
+  --cmake-args -DXARM_SDK_ROOT="$XARM_SDK_ROOT" -DBUILD_TESTING=OFF
+source install/setup.bash
 ```
 
-编译成功后会生成 `publish/modules/install/` 目录。
+`BUILD_TESTING=OFF` 不构建开发测试。客户 Release 目前保留包内 `test/` 源文件，因为 CMake 引用了这些文件；正常启动不会执行测试。根目录内部 `tests/` 不进入客户 Release。
 
-### 1.3 CAN 接口准备
+## 一个启动入口
+
+编译后，从 `publish/modules` 执行：
 
 ```bash
-# 配置 CAN 接口
-cd /path/to/publish/xarm_can/package/libexec
-bash setup_can_interfaces.sh
-
-# 验证接口已 UP
-ip link show | grep can
+bash src/xarm_ros2/start_xarm_ros2.sh --help
 ```
 
-编译成功后会生成 `publish/modules/install/` 目录。
+| 参数 | 可选值与说明 |
+|---|---|
+| `mode` | `single` 单臂；`bimanual` 双臂，默认 single |
+| `scene` | `control` 基础控制；`moveit` 规划与 RViz，默认 control |
+| `hardware` | `fake` 假硬件；`real` 真机，默认 real，建议始终显式填写 |
+| `controller` | `trajectory` 时间轨迹；`position` 直接位置，默认 trajectory |
+| `rviz` | 单臂基础控制是否显示 RViz，默认 false；MoveIt 自动开启 RViz |
+| `can_interface` | 单臂 CAN，必须填写 |
+| `single_side` | 单臂安装侧 left/right，必须填写，与 CAN 名称独立 |
+| `right_can_interface` / `left_can_interface` | 双臂真机必须显式填写，且不能相同 |
+| `--dry-run` | 只打印底层启动命令，不加载 ROS 或连接硬件 |
 
-### 1.4 进入脚本目录
+MoveIt 当前要求 `mode:=bimanual controller:=trajectory`。双臂基础控制不带 RViz；需要双臂可视化使用 MoveIt 场景。CAN、安装侧及白名单中的底层配置可按 `参数:=值` 传入；未知参数直接报错。底层配置白名单为 `arm_type`、`description_package`、`description_file`、`runtime_config_package`、`controllers_file`。不支持自定义命名空间。避免重复指定同一个参数。
+
+### 双臂假硬件＋MoveIt
 
 ```bash
-cd /path/to/publish/modules/src/xarm_ros2
+bash src/xarm_ros2/start_xarm_ros2.sh \
+  mode:=bimanual scene:=moveit hardware:=fake controller:=trajectory
 ```
 
----
+RViz 中打开 MotionPlanning，Planning Group 选择 `left_arm` 或 `right_arm`，开始状态选当前状态，拖动末端标记设置目标，先点击 Plan 检查轨迹，再点击 Execute。当前分别定义左右臂规划组，没有双臂联合规划组。假硬件用于软件验证，不代表真机验收。
 
-## 2. 启动命令
+### 双臂真机＋MoveIt
 
-### 2.1 脚本语法
+先配置好 CAN。以下示例仅适用于右受控臂接 can1、左受控臂接 can3；按实际接线修改。
 
 ```bash
-./start_xarm_ros2.sh [single|bimanual] [ros2_launch_参数...]
+bash src/xarm_ros2/start_xarm_ros2.sh \
+  mode:=bimanual scene:=moveit hardware:=real controller:=trajectory \
+  right_can_interface:=can1 left_can_interface:=can3
 ```
 
-第一个参数为模式：`single`（单臂）或 `bimanual`（双臂）。后续参数全部透传到 `ros2 launch`。
+此入口已启动硬件、控制器、MoveIt 和 RViz，不要再重复启动 bringup。启动会接管硬件，确认工作空间和设备状态后执行。
 
-### 2.2 常用启动示例
+### 单臂基础控制
+
+RViz 只显示所选侧手臂和夹爪。安装坐标系保留供 TF 和控制使用。
 
 ```bash
-# 1. 单臂默认启动
-./start_xarm_ros2.sh
-
-# 2. 单臂 + 假硬件（不接真实机械臂，用于软件验证）
-./start_xarm_ros2.sh single use_fake_hardware:=true
-
-# 3. 单臂 + 启动 RViz 可视化
-./start_xarm_ros2.sh single start_rviz:=true
-
-# 4. 单臂 + 指定 CAN 接口
-./start_xarm_ros2.sh single can_interface:=can0
-
-# 5. 单臂完整参数
-./start_xarm_ros2.sh single \
-  arm_type:=v10 \
-  use_fake_hardware:=false \
-  can_interface:=can0 \
-  start_rviz:=true \
-  robot_controller:=joint_trajectory_controller
-
-# 6. 双臂默认启动
-./start_xarm_ros2.sh bimanual
-
-# 7. 双臂 + 假硬件 + RViz
-./start_xarm_ros2.sh bimanual use_fake_hardware:=true start_rviz:=true
-
-# 8. 查看帮助
-./start_xarm_ros2.sh --help
+bash src/xarm_ros2/start_xarm_ros2.sh \
+  mode:=single scene:=control hardware:=fake controller:=trajectory \
+  can_interface:=can0 single_side:=left rviz:=true
 ```
 
----
+连接真机时改为 `hardware:=real`，并核对实际 CAN 和安装侧。
 
-## 3. 常用 launch 参数详解
-
-| 参数 | 默认值 | 说明 |
-|------|--------|------|
-| `arm_type` | `v10` | 机械臂型号（v10 代表 10 自由度版本，x7 代表 7 自由度版本）|
-| `use_fake_hardware` | `false` | `true` 使用虚拟硬件，无需实体机械臂，可用于纯软件调试 |
-| `start_rviz` | `false` | `true` 同时启动 RViz 可视化工具，可以看到机械臂 3D 模型 |
-| `can_interface` | `can0` | CAN 接口名称，必须与系统中实际接口名一致 |
-| `robot_controller` | `joint_trajectory_controller` | 控制器类型，另可选 `forward_position_controller` |
-| `description_package` | `xarm_description` | 机器人描述包，一般不需要改动 |
-| `description_file` | `v10.urdf.xacro` | URDF 描述文件名 |
-| `runtime_config_package` | `xarm_bringup` | 控制器配置包，存放控制器参数文件 |
-| `arm_prefix` | （空）| 关节名前缀，双臂时通常为 `left_` 或 `right_` |
-| `controllers_file` | `xarm_v10_controllers.yaml` | 控制器配置文件名 |
-
-**两种控制器的区别：**
-
-| 控制器 | 特点 | 适合场景 |
-|--------|------|---------|
-| `joint_trajectory_controller` | 按时间轨迹跟踪，精确平滑 | 精确运动、演示、录制数据 |
-| `forward_position_controller` | 直接下发位置命令，响应快 | 快速验证、遥操作配合 |
-
----
-
-## 4. 启动后状态检查
-
-启动成功后，可以通过以下命令验证各组件运行状态：
+### 双臂直接位置控制
 
 ```bash
-# 查看已运行的 ROS2 节点
-ros2 node list
+bash src/xarm_ros2/start_xarm_ros2.sh \
+  mode:=bimanual scene:=control hardware:=fake controller:=position
+```
 
-# 查看所有话题
-ros2 topic list
+直接位置控制接收左右控制器各自 `commands` 话题上的 Float64MultiArray，每臂按 joint1～joint7 顺序提供 7 个弧度值。它不做 MoveIt 路径规划，不要直接跳变到未经核对的目标。
 
-# 查看所有服务
-ros2 service list
+只使用本文统一参数。位置式模式参数及旧的硬件、控制器和显示参数已移除；双臂真机必须显式指定左右 CAN。
 
-# 查看控制器状态（核心检查项）
+## 控制器关系
+
+| 控制器 | 用途 |
+|---|---|
+| `joint_state_broadcaster` | 将硬件反馈发布为 `/joint_states` |
+| `left/right_joint_trajectory_controller` | 接收 FollowJointTrajectory，按时间插值输出位置目标，供 MoveIt 使用 |
+| `left/right_forward_position_controller` | 直接转发每臂 7 维位置数组 |
+| `left/right_gripper_controller` | 接收夹爪动作目标 |
+
+位置目标经 xarm_hardware 转换为 CAN SDK 的 MIT 命令，使用配置的 Kp/Kd 和重力补偿。轨迹控制与直接位置控制占用相同位置接口，不能同时激活。现有速度 YAML 和硬件力矩路径不等于完整可用的速度/力矩启动方案，统一入口只提供已配置的位置和轨迹模式。
+
+## 多套环境隔离
+
+同一 ROS 域不要重复启动同名控制系统。启动与检查终端统一设置一个未占用的域，例如 `export ROS_DOMAIN_ID=42`，然后再运行启动或检查命令。域隔离不隔离 CAN；必须先停止访问相同电机的其他控制程序。MoveIt、TF 和控制节点使用同一份渲染后的双臂模型。
+
+## 状态检查与故障定位
+
+另开终端，在 `publish/modules` 下：
+
+```bash
+source /opt/ros/humble/setup.bash
+source install/setup.bash
 ros2 control list_controllers
-
-# 查看硬件接口状态
 ros2 control list_hardware_interfaces
+ros2 topic echo /joint_states --once
 ```
 
-**期望看到的控制器状态：**
-```
-joint_trajectory_controller  [active]
-joint_state_broadcaster       [active]
-```
+双臂轨迹模式预期左右轨迹控制器、左右夹爪控制器及状态广播器 active。
 
----
+- `install/setup.bash` 不存在：先在本机完成编译。
+- 硬件激活提示反馈无效或超限：核对反馈值、零点、限位、实际 CAN；不要通过放宽限位绕过检查。日志 joint 编号从 0 开始。
+- 控制器已加载或存在重复 controller_manager：检查本机残留进程与 ROS 域内其他节点，避免重复启动。
+- RViz 能看到模型不代表硬件激活或轨迹执行成功，应同时检查控制器状态。
 
-## 5. 运动控制命令
+## 与 UI 遥操数采的区别
 
-
-### 5.1 单臂轨迹 action（推荐，更精确平滑）
-
-```bash
-ros2 action send_goal /joint_trajectory_controller/follow_joint_trajectory \
-  control_msgs/action/FollowJointTrajectory "{
-    trajectory: {
-      joint_names: [xarm_joint1, xarm_joint2, xarm_joint3, xarm_joint4, xarm_joint5, xarm_joint6, xarm_joint7],
-      points: [{
-        positions: [0.0, -0.4, 0.0, 1.2, 0.0, 1.0, 0.0],
-        time_from_start: {sec: 3}
-      }]
-    }
-  }"
-```
-
-`time_from_start` 表示从当前位置运动到目标位置的时间（3 秒），控制器会自动规划插值轨迹。
-
-### 5.2 查看关节状态
-
-```bash
-# 实时查看关节位置
-ros2 topic echo /joint_states
-
-# 切换控制器
-ros2 control switch_controllers \
-  --deactivate joint_trajectory_controller \
-  --activate forward_position_controller
-```
-
----
-
-## 6. 常见问题排查
-
-### 6.1 提示 `install/setup.bash` 不存在
-
-**原因：** 发布包未预置 `install` 目录，或者 colcon 编译尚未执行。
-
-**解决：** 在 `publish/modules` 下先执行 colcon 编译：
-```bash
-cd /path/to/publish/modules
-source /opt/ros/humble/setup.bash
-export XARM_SDK_ROOT=/path/to/publish/xarm_can/package
-colcon build --base-paths src/xarm_ros2 src/xarm_description \
-  --cmake-args -DXARM_SDK_ROOT=$XARM_SDK_ROOT
-```
-
-### 6.2 控制器未激活（active）
-
-**解决：**
-```bash
-# 查看控制器状态
-ros2 control list_controllers
-
-# 手动激活控制器
-ros2 control load_controller joint_trajectory_controller
-ros2 control set_controller_state joint_trajectory_controller active
-```
-
-### 6.3 真实硬件无动作
-
-**排查步骤：**
-1. 检查 `use_fake_hardware` 是否误设为 `true`
-2. 检查 CAN 接口是否正常：`ip link show | grep can`
-3. 检查控制器是否已激活：`ros2 control list_controllers`
-4. 确认 `can_interface` 参数与实际接口名一致
-
-### 6.4 colcon 编译时报"找不到包"
-
-**原因：** 未使用 `--base-paths` 限制编译范围，colcon 扫描到了其他目录下同名包。
-
-**解决：** 确保使用 `--base-paths src/xarm_ros2 src/xarm_description` 限制范围：
-```bash
-colcon build --base-paths src/xarm_ros2 src/xarm_description \
-  --packages-select xarm xarm_bringup xarm_hardware xarm_description \
-  --cmake-args -DXARM_SDK_ROOT=$XARM_SDK_ROOT
-```
-
----
+UI 主从遥操使用 xarm_teleop 的 ROS2 入口，并发布 leader/follower 的关节及夹爪话题。这里的 bringup `/joint_states` 不能直接替代采集器 teleop 数据源。使用主从遥操采集时，在 UI 勾选启用 ROS2 节点，不要同时启动本入口占用相同设备。

@@ -7,7 +7,10 @@ XArm 控制 Web UI 后端服务器
 from flask import Flask, render_template, request, jsonify, Response
 from flask_cors import CORS
 from flask_socketio import SocketIO, emit
+from robot_preview import register_robot_preview
 import subprocess
+import shlex
+import re
 import os
 import signal
 import threading
@@ -34,11 +37,83 @@ app.jinja_env.variable_start_string = '[['
 app.jinja_env.variable_end_string = ']]'
 
 CORS(app)
-socketio = SocketIO(app, cors_allowed_origins="*")
+socketio = SocketIO(app, cors_allowed_origins="*", async_mode="threading")
 
 # 全局进程管理
 active_processes: Dict[str, subprocess.Popen] = {}
 process_lock = threading.Lock()
+# Serialize teleop transactions without nesting the ProcessManager lock.
+teleop_lock = threading.Lock()
+teleop_configs = {}
+teleop_owners = {}
+TELEOP_SIDES = ("left_arm", "right_arm")
+TELEOP_STARTUP_GRACE = 0.2
+TELEOP_TERM_TIMEOUT = 15.0
+TELEOP_KILL_TIMEOUT = 5.0
+
+
+def _read_process_identity(pid):
+    """Read Linux identity without waitpid/poll, preserving an exited group leader."""
+    try:
+        text = (Path('/proc') / str(pid) / 'stat').read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    fields = text[text.rfind(')') + 2:].split()
+    return {'pid': int(pid), 'state': fields[0], 'pgid': int(fields[2]),
+            'sid': int(fields[3]), 'start_ticks': int(fields[19])}
+
+
+def _capture_teleop_owner(process):
+    # Popen completed setsid before returning. Do not reap this leader while any
+    # child is alive: its reserved PID is our non-reusable process-group anchor.
+    owner = {'process': process, 'pgid': process.pid, 'sid': process.pid,
+             'start_ticks': None, 'retired': False}
+    try:
+        identity = _read_process_identity(process.pid)
+        if identity is None or identity['pgid'] != process.pid or identity['sid'] != process.pid:
+            raise ValueError('无法核对新建遥操作进程组身份')
+        owner['start_ticks'] = identity['start_ticks']
+    except (OSError, ValueError, IndexError) as exc:
+        owner['tracking_error'] = str(exc)
+    return owner
+
+
+def _teleop_group_state(owner):
+    """Return running/stopped/unknown, never infer group exit from parent exit."""
+    if owner.get('retired'):
+        return {'state': 'stopped', 'members': []}
+    try:
+        anchor = _read_process_identity(owner['pgid'])
+        if (owner['start_ticks'] is None or anchor is None or
+                anchor['start_ticks'] != owner['start_ticks'] or
+                anchor['pgid'] != owner['pgid'] or anchor['sid'] != owner['sid']):
+            raise ValueError('无法确认原遥操作进程组身份，未向其他进程发送信号')
+        members = []
+        for entry in Path('/proc').iterdir():
+            if not entry.name.isdigit():
+                continue
+            identity = _read_process_identity(int(entry.name))
+            if (identity and identity['pgid'] == owner['pgid'] and
+                    identity['sid'] == owner['sid'] and identity['state'] not in ('Z', 'X')):
+                members.append(identity['pid'])
+        return {'state': 'running' if members else 'stopped', 'members': members}
+    except (OSError, ValueError, IndexError) as exc:
+        return {'state': 'unknown', 'members': [], 'message': str(exc)}
+
+
+def _retire_teleop_owner(name, owner):
+    """Caller holds process_lock and has confirmed no live group members."""
+    if teleop_owners.get(name) is owner:
+        owner['retired'] = True
+        owner['process'].poll()  # Safe to reap only after the entire group exited.
+        teleop_owners.pop(name, None)
+        if active_processes.get(name) is owner['process']:
+            active_processes.pop(name, None)
+        teleop_configs.pop(name.removeprefix('teleop_'), None)
+
+
+def _teleop_has_activity(entry):
+    return bool(entry.get('running') or entry.get('pending'))
 
 
 class CameraPreviewManager:
@@ -46,26 +121,30 @@ class CameraPreviewManager:
 
     def __init__(self):
         self._lock = threading.Lock()
+        self._runtime_lock = threading.RLock()
         self._frames = {name: None for name in CAMERA_PREVIEW_TOPICS}
         self._subscriptions = {}
         self._rclpy = None
         self._node = None
-        self._bridge = None
         self._executor_thread = None
 
     def _ensure_runtime(self) -> Dict:
+        with self._runtime_lock:
+            return self._ensure_runtime_unlocked()
+
+    def _ensure_runtime_unlocked(self) -> Dict:
         if self._node is not None:
             return {"success": True}
         try:
             import rclpy
-            from cv_bridge import CvBridge
+            import cv2
+            import numpy
             from rclpy.node import Node
 
             if not rclpy.ok():
                 rclpy.init(args=None)
             self._rclpy = rclpy
             self._node = Node("xarm_ui_preview_node")
-            self._bridge = CvBridge()
             self._executor_thread = threading.Thread(target=self._spin, daemon=True)
             self._executor_thread.start()
             return {"success": True}
@@ -81,11 +160,38 @@ class CameraPreviewManager:
                 logger.error(f"相机预览 spin 失败: {exc}")
                 time.sleep(0.2)
 
+    @staticmethod
+    def _image_to_bgr(msg):
+        """Decode 8-bit color images, including row padding, without cv_bridge."""
+        import cv2
+        import numpy as np
+
+        formats = {
+            "bgr8": (3, None),
+            "rgb8": (3, cv2.COLOR_RGB2BGR),
+            "bgra8": (4, cv2.COLOR_BGRA2BGR),
+            "rgba8": (4, cv2.COLOR_RGBA2BGR),
+            "mono8": (1, cv2.COLOR_GRAY2BGR),
+        }
+        if msg.encoding not in formats:
+            raise ValueError(f"不支持的彩色预览编码: {msg.encoding}")
+        channels, conversion = formats[msg.encoding]
+        row_bytes = msg.width * channels
+        if msg.width <= 0 or msg.height <= 0 or msg.step < row_bytes:
+            raise ValueError("图像尺寸或步长无效")
+        pixels = np.frombuffer(msg.data, dtype=np.uint8)
+        if pixels.size < msg.height * msg.step:
+            raise ValueError("图像数据长度不足")
+        rows = pixels[:msg.height * msg.step].reshape(msg.height, msg.step)
+        shape = (msg.height, msg.width, channels) if channels > 1 else (msg.height, msg.width)
+        frame = np.ascontiguousarray(rows[:, :row_bytes].reshape(shape))
+        return cv2.cvtColor(frame, conversion) if conversion is not None else frame
+
     def _make_callback(self, camera_name: str):
         def _callback(msg):
             try:
                 import cv2
-                frame = self._bridge.imgmsg_to_cv2(msg, desired_encoding="bgr8")
+                frame = self._image_to_bgr(msg)
                 ok, encoded = cv2.imencode(".jpg", frame)
                 if ok:
                     with self._lock:
@@ -101,6 +207,7 @@ class CameraPreviewManager:
             return runtime
         try:
             from sensor_msgs.msg import Image
+            from rclpy.qos import qos_profile_sensor_data
             targets = camera_names or list(CAMERA_PREVIEW_TOPICS.keys())
             with self._lock:
                 for camera_name in targets:
@@ -112,7 +219,7 @@ class CameraPreviewManager:
                         Image,
                         CAMERA_PREVIEW_TOPICS[camera_name],
                         self._make_callback(camera_name),
-                        10,
+                        qos_profile_sensor_data,
                     )
                     self._subscriptions[camera_name] = sub
             return {"success": True, "message": "相机预览已启动"}
@@ -145,12 +252,13 @@ class CameraPreviewManager:
 
 
 preview_manager = CameraPreviewManager()
+robot_preview_manager = register_robot_preview(app, ros_manager=preview_manager)
 
 # 项目根目录
 PROJECT_ROOT = Path(__file__).parent.parent.parent
 TELEOP_DIR = PROJECT_ROOT / "src" / "xarm_teleop"
 TELEOP_SCRIPT_DIR = PROJECT_ROOT / "src" / "xarm_teleop" / "script"
-COLLECTOR_DIR = PROJECT_ROOT / "src" / "lerobot_collector"
+COLLECTOR_DIR = PROJECT_ROOT.parent / "lerobot_collector"
 XARM_CAN_LIBEXEC_DIR = PROJECT_ROOT.parent / "xarm_can" / "package" / "libexec"
 
 
@@ -175,8 +283,14 @@ class ProcessManager:
             enable_stdin: 是否启用stdin通信（用于交互式控制）
         """
         with process_lock:
-            if name in active_processes and active_processes[name].poll() is None:
-                return {"success": False, "message": f"进程 {name} 已在运行"}
+            if name in teleop_owners:
+                owner = teleop_owners[name]
+                if _teleop_group_state(owner)['state'] != 'stopped':
+                    return {"success": False, "message": f"进程组 {name} 仍在运行或尚未确认退出"}
+                _retire_teleop_owner(name, owner)
+            elif name in active_processes:
+                if name in ('teleop_left_arm', 'teleop_right_arm') or active_processes[name].poll() is None:
+                    return {"success": False, "message": f"进程 {name} 已在运行或身份待确认"}
             
             try:
                 # 合并环境变量
@@ -198,6 +312,8 @@ class ProcessManager:
                 )
                 
                 active_processes[name] = process
+                if name in ('teleop_left_arm', 'teleop_right_arm'):
+                    teleop_owners[name] = _capture_teleop_owner(process)
                 logger.info(f"✅ 启动进程: {name}, PID: {process.pid}")
                 
                 # 启动日志监听线程
@@ -220,6 +336,9 @@ class ProcessManager:
     @staticmethod
     def stop_process(name: str) -> Dict:
         """停止一个后台进程"""
+        if name in ('teleop_left_arm', 'teleop_right_arm'):
+            with teleop_lock:
+                return _stop_owned_teleop(name.removeprefix('teleop_'))
         fallback_patterns = {
             'camera_node': r'multi_realsense|realsense2_camera|ros2 launch multi_realsense',
             'teleop_right_arm': r'unilateral_control.*right_arm|launch_unilateral.*right_arm',
@@ -280,6 +399,21 @@ class ProcessManager:
         with process_lock:
             status = {}
             for name, process in list(active_processes.items()):
+                owner = teleop_owners.get(name)
+                if owner is not None:
+                    group = _teleop_group_state(owner)
+                    status[name] = {'running': group['state'] == 'running',
+                                    'pending': group['state'] == 'unknown',
+                                    'pid': owner['pgid'], 'member_pids': group['members']}
+                    if group['state'] == 'unknown':
+                        status[name]['message'] = group['message']
+                    if group['state'] == 'stopped':
+                        _retire_teleop_owner(name, owner)
+                    continue
+                if name in ('teleop_left_arm', 'teleop_right_arm'):
+                    status[name] = {'running': False, 'pending': True, 'pid': process.pid,
+                                    'message': '进程组身份未记录，无法确认该臂状态'}
+                    continue
                 poll_result = process.poll()
                 if poll_result is None:
                     status[name] = {"running": True, "pid": process.pid}
@@ -318,6 +452,15 @@ class ProcessManager:
                 if pids:
                     status[name] = {"running": True, "pid": pids[0]}
             
+            for side in TELEOP_SIDES:
+                entry = status.setdefault('teleop_' + side, {'running': False})
+                process = active_processes.get('teleop_' + side)
+                entry['managed'] = ('teleop_' + side) in teleop_owners
+                if entry['managed'] and side in teleop_configs:
+                    entry['config'] = dict(teleop_configs[side])
+            running_count = sum(bool(status['teleop_' + side]['running']) for side in TELEOP_SIDES)
+            status['teleop_dual_arm'] = {'running': running_count == 2, 'partial': running_count == 1,
+                                        'running_arms': [side for side in TELEOP_SIDES if status['teleop_' + side]['running']]}
             return status
     
     @staticmethod
@@ -388,55 +531,175 @@ def process_status():
     return jsonify(ProcessManager.get_status())
 
 
+def _teleop_sides(arm_side):
+    if arm_side == 'dual_arm':
+        return TELEOP_SIDES
+    if arm_side in TELEOP_SIDES:
+        return (arm_side,)
+    raise ValueError('arm_side 必须为 left_arm、right_arm 或 dual_arm')
+
+
+def _teleop_request(data):
+    if not isinstance(data, dict):
+        raise ValueError('请求必须是 JSON 对象')
+    sides = _teleop_sides(data.get('arm_side', 'right_arm'))
+    use_ros2 = data.get('use_ros2', False)
+    if not isinstance(use_ros2, bool):
+        raise ValueError('use_ros2 必须为布尔值')
+    configs = {}
+    for side in sides:
+        # Preserve the existing single-arm API and its defaults.
+        prefix = side.split('_')[0]
+        leader_key = prefix + '_leader_can' if len(sides) == 2 else 'leader_can'
+        follower_key = prefix + '_follower_can' if len(sides) == 2 else 'follower_can'
+        leader_default = 'can0' if side == 'right_arm' else 'can2'
+        follower_default = 'can1' if side == 'right_arm' else 'can3'
+        leader = data.get(leader_key, leader_default if len(sides) == 1 else None)
+        follower = data.get(follower_key, follower_default if len(sides) == 1 else None)
+        for interface in (leader, follower):
+            if not isinstance(interface, str) or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}', interface):
+                raise ValueError('请填写有效 CAN 接口名（最多15字符）')
+        configs[side] = {'leader_can': leader, 'follower_can': follower, 'use_ros2': use_ros2}
+    interfaces = [config[key] for config in configs.values() for key in ('leader_can', 'follower_can')]
+    if len(set(interfaces)) != len(interfaces):
+        raise ValueError('每个主臂、从臂必须使用不同 CAN 接口；双臂需要4个不同接口')
+    return sides, configs
+
+
+def _wait_teleop_group(owner, timeout):
+    deadline = time.monotonic() + timeout
+    while True:
+        state = _teleop_group_state(owner)
+        if state['state'] != 'running' or time.monotonic() >= deadline:
+            return state
+        time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+
+
+def _signal_owned_teleop(owner, sig):
+    # Keep the leader unreaped from identity validation through signalling.
+    # get_status/retire use the same lock; group waits stay outside this lock.
+    with process_lock:
+        state = _teleop_group_state(owner)
+        if state['state'] == 'unknown':
+            raise ValueError(state['message'])
+        if state['state'] == 'running':
+            os.killpg(owner['pgid'], sig)
+
+
+def _stop_owned_teleop(side):
+    name = 'teleop_' + side
+    with process_lock:
+        owner = teleop_owners.get(name)
+    if owner is None:
+        return {'success': False, 'message': '此 UI 未跟踪该臂进程组，不会终止其他会话'}
+    # Never wait/reap only the bash parent: its child may still control motors.
+    try:
+        state = _teleop_group_state(owner)
+        if state['state'] == 'unknown':
+            return {'success': False, 'pending': True, 'message': state['message']}
+        if state['state'] == 'running':
+            try:
+                _signal_owned_teleop(owner, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            state = _wait_teleop_group(owner, TELEOP_TERM_TIMEOUT)
+            if state['state'] == 'running':
+                try:
+                    _signal_owned_teleop(owner, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                state = _wait_teleop_group(owner, TELEOP_KILL_TIMEOUT)
+        if state['state'] != 'stopped':
+            return {'success': False, 'pending': True,
+                    'message': state.get('message', '遥操作进程组尚未退出，已保留跟踪记录')}
+        with process_lock:
+            _retire_teleop_owner(name, owner)
+        return {'success': True, 'message': '该臂遥操作进程组已全部退出'}
+    except Exception as exc:
+        return {'success': False, 'pending': True, 'message': str(exc)}
+
+
 @app.route('/api/teleop/start', methods=['POST'])
 def start_teleop():
-    """启动遥操作"""
-    data = request.json
-    arm_side = data.get('arm_side', 'right_arm')
-    leader_can = data.get('leader_can', 'can0' if arm_side == 'right_arm' else 'can2')
-    follower_can = data.get('follower_can', 'can1' if arm_side == 'right_arm' else 'can3')
-    use_ros2 = data.get('use_ros2', False)
-    
-    script_name = 'launch_unilateral_ros2.sh' if use_ros2 else 'launch_unilateral.sh'
-    script_path = TELEOP_SCRIPT_DIR / script_name
-    
-    if not script_path.exists():
-        return jsonify({"success": False, "message": f"脚本不存在: {script_path}"})
-    
-    command = ['bash', str(script_path), arm_side, leader_can, follower_can]
-    process_name = f"teleop_{arm_side}"
-    
-    result = ProcessManager.start_process(
-        name=process_name,
-        command=command,
-        cwd=str(TELEOP_DIR)
-    )
-    
-    return jsonify(result)
+    """Start one arm or both, keeping each existing arm session independent."""
+    try:
+        sides, configs = _teleop_request(request.get_json(silent=True))
+    except ValueError as exc:
+        return jsonify({'success': False, 'message': str(exc)}), 400
+    with teleop_lock:
+        status = ProcessManager.get_status()
+        with process_lock:
+            owned = {side: active_processes.get('teleop_' + side) for side in TELEOP_SIDES}
+            current_configs = dict(teleop_configs)
+        for side in TELEOP_SIDES:
+            if not _teleop_has_activity(status.get('teleop_' + side, {})):
+                continue
+            if status['teleop_' + side].get('pending'):
+                return jsonify({'success': False, 'message': '原遥操作进程组状态待确认，请先处理退出状态'}), 409
+            current = current_configs.get(side)
+            if owned[side] is None or current is None:
+                return jsonify({'success': False, 'message': '检测到未由此 UI 管理的遥操作，请先在原终端退出'}), 409
+            if side in configs:
+                if current != configs[side]:
+                    return jsonify({'success': False, 'message': '该臂已按其他配置运行，请先停止该臂再修改'}), 409
+            else:
+                busy = {current['leader_can'], current['follower_can']}
+                if any(busy.intersection((c['leader_can'], c['follower_can'])) for c in configs.values()):
+                    return jsonify({'success': False, 'message': 'CAN 接口与正在运行的另一臂冲突'}), 409
+        # Validate all scripts before starting either side.
+        script_paths = {}
+        for side in sides:
+            filename = 'launch_unilateral_ros2.sh' if configs[side]['use_ros2'] else 'launch_unilateral.sh'
+            script_paths[side] = TELEOP_SCRIPT_DIR / filename
+            if not script_paths[side].exists():
+                return jsonify({'success': False, 'message': '遥操作启动脚本不存在: ' + filename}), 400
+        started, reused, results = [], [], {}
+        for side in sides:
+            if status.get('teleop_' + side, {}).get('running'):
+                reused.append(side)
+                results[side] = {'success': True, 'already_running': True}
+                continue
+            config = configs[side]
+            result = ProcessManager.start_process(
+                name='teleop_' + side,
+                command=['bash', str(script_paths[side]), side, config['leader_can'], config['follower_can']],
+                cwd=str(TELEOP_DIR))
+            if result.get('success'):
+                started.append(side)
+                with process_lock:
+                    teleop_configs[side] = dict(config)
+                # Catch immediate script failures; process creation is not a robot-ready acknowledgement.
+                time.sleep(TELEOP_STARTUP_GRACE)
+                with process_lock:
+                    owner = teleop_owners.get('teleop_' + side)
+                    group = _teleop_group_state(owner) if owner else {'state': 'unknown'}
+                    if group['state'] != 'running':
+                        result = {'success': False, 'message': '启动进程组未运行或身份待确认，请查看该臂日志'}
+            results[side] = result
+            if not result.get('success'):
+                rollback = {arm: _stop_owned_teleop(arm) for arm in reversed(started)}
+                return jsonify({'success': False, 'message': '遥操作启动失败，仅回退本次新启动的进程',
+                                'arms': results, 'reused': reused, 'rollback': rollback}), 500
+        return jsonify({'success': True, 'message': '遥操作进程已启动；请查看各臂日志确认设备状态',
+                        'arms': results, 'started': started, 'reused': reused})
 
 
 @app.route('/api/teleop/stop', methods=['POST'])
 def stop_teleop():
-    """停止遥操作"""
-    data = request.json
-    arm_side = data.get('arm_side', 'right_arm')
-    process_name = f"teleop_{arm_side}"
-    
-    # 先停止Web UI跟踪的进程
-    result = ProcessManager.stop_process(process_name)
-    
-    # 额外清理：强制杀死所有unilateral_control进程
+    data = request.get_json(silent=True)
     try:
-        subprocess.run(
-            ['pkill', '-9', '-f', 'unilateral_control'],
-            capture_output=True,
-            timeout=5
-        )
-        logger.info("已清理所有 unilateral_control 进程")
-    except Exception as e:
-        logger.warning(f"清理进程时出错: {e}")
-    
-    return jsonify(result)
+        if not isinstance(data, dict):
+            raise ValueError('请求必须是 JSON 对象')
+        sides = _teleop_sides(data.get('arm_side', 'right_arm'))
+    except ValueError as exc:
+        return jsonify({'success': False, 'message': str(exc)}), 400
+    with teleop_lock:
+        status = ProcessManager.get_status()
+        results = {side: (_stop_owned_teleop(side) if _teleop_has_activity(status.get('teleop_' + side, {}))
+                          else {'success': True, 'already_stopped': True, 'message': '该臂未运行'}) for side in sides}
+    success = all(result.get('success') for result in results.values())
+    return jsonify({'success': success, 'arms': results,
+                    'message': '所选遥操作进程已退出' if success else '部分进程未退出或不属于此 UI，请查看各臂状态'})
 
 
 @app.route('/api/can/status', methods=['GET'])
@@ -584,10 +847,10 @@ def check_cameras():
     try:
         workspace_setup = str(PROJECT_ROOT / "install" / "setup.bash")
         result = subprocess.run(
-            ['bash', '-c', f'source /opt/ros/humble/setup.bash && source {workspace_setup} && ros2 run multi_realsense check_cameras.py'],
+            ['bash', '-c', f'source /opt/ros/humble/setup.bash && source {shlex.quote(workspace_setup)} && ros2 run multi_realsense check_cameras.py'],
             capture_output=True,
             text=True,
-            timeout=10
+            timeout=20
         )
         
         output = result.stdout
@@ -598,9 +861,10 @@ def check_cameras():
         logger.info(f"检查相机 - stdout: {output[:200] if output else '(空)'}")
         logger.info(f"检查相机 - stderr: {error[:200] if error else '(空)'}")
         
-        # 判断是否检测到相机：检查输出中是否包含成功标志
-        # 即使返回码非0，只要输出包含"检测到"和"相机"就认为成功
-        has_camera = output and ('✅ 检测到' in output or ('检测到' in output and '相机' in output))
+        # Only a successful enumeration is a positive result; "未检测到" is not success.
+        import re
+        count_match = re.search(r'✅ 检测到\s+(\d+)\s+个相机', output)
+        has_camera = result.returncode == 0 and count_match and int(count_match.group(1)) > 0
         
         if has_camera:
             # 提取关键信息：相机数量和每个相机的信息
@@ -633,17 +897,24 @@ def check_cameras():
                 "error": error
             })
         else:
-            # 没有连接设备
+            # Do not turn missing tools, packages, or workspace errors into "no camera".
+            no_camera = "❌ 未检测到 RealSense 相机" in output
+            details = "\n".join(part.strip() for part in (output, error) if part.strip())
+            message = ("未检测到 RealSense 相机，请检查连接、权限和驱动"
+                       if no_camera else "相机检测命令执行失败，请查看以下详细信息")
             return jsonify({
                 "success": False,
-                "output": "⚠️ 未检测到 RealSense 相机，请检查是否已连接",
+                "output": message + ("\n\n" + details if details else ""),
+                "message": message,
+                "raw_output": output,
                 "error": error,
-                "no_camera": True
+                "returncode": result.returncode,
+                "no_camera": no_camera,
             })
     except subprocess.TimeoutExpired:
         return jsonify({
             "success": False,
-            "message": "检查相机超时（10秒）",
+            "message": "检查相机超时（20秒）",
             "error": "命令执行超时，请检查系统状态"
         })
     except Exception as e:
@@ -665,69 +936,45 @@ def launch_cameras():
     import tempfile
     workspace_setup = str(PROJECT_ROOT / "install" / "setup.bash")
     
-    if camera_config == 'multi':
-        serial_chest = data.get('serialChest', '')
-        serial_left = data.get('serialLeft', '')
-        serial_right = data.get('serialRight', '')
+    def serial_value(value):
+        serial = str(value or '').strip()
+        if serial.startswith('_'):
+            serial = serial[1:]
+        if serial and not serial.isdecimal():
+            raise ValueError("相机序列号应为数字，可带一个前导下划线")
+        return serial
 
-        if serial_left and serial_right and serial_left == serial_right:
-            return jsonify({
-                "success": False,
-                "message": "左手腕和右手腕不能选择同一个相机序列号"
-            })
+    try:
+        if camera_config == 'multi':
+            roles = {'serialChest': 'serial_chest', 'serialLeft': 'serial_left',
+                     'serialRight': 'serial_right'}
+            selected = [(arg, serial_value(data.get(key))) for key, arg in roles.items()]
+            selected = [(arg, serial) for arg, serial in selected if serial]
+            if not selected:
+                return jsonify({"success": False, "message": "请至少选择一个相机"})
+            if len({serial for _, serial in selected}) != len(selected):
+                return jsonify({"success": False, "message": "同一相机不能分配给多个位置"})
+            command_args = ['ros2', 'launch', 'multi_realsense', 'multi_cameras.launch.py']
+            command_args += [f'{arg}:=_{serial}' for arg, serial in selected]
+        elif camera_config == 'single':
+            serial = serial_value(data.get('serialNo'))
+            if not serial:
+                return jsonify({"success": False, "message": "请先检查相机并选择序列号"})
+            command_args = ['ros2', 'launch', 'multi_realsense', 'single_camera.launch.py',
+                            f"camera_name:={data.get('cameraName', 'test_cam')}",
+                            f'serial_no:=_{serial}']
+        else:
+            return jsonify({"success": False, "message": "未知相机配置"}), 400
+    except ValueError as exc:
+        return jsonify({"success": False, "message": str(exc)}), 400
 
-        # 构建 launch 参数，只包含非空的序列号
-        launch_params = []
-        if serial_chest:
-            launch_params.append(f'serial_chest:="{serial_chest}"')
-        if serial_left:
-            launch_params.append(f'serial_left:="{serial_left}"')
-        if serial_right:
-            launch_params.append(f'serial_right:="{serial_right}"')
-        
-        # 至少需要一个相机
-        if not launch_params:
-            return jsonify({
-                "success": False,
-                "message": "请至少选择一个相机"
-            })
-        
-        params_str = ' '.join(launch_params)
-        
-        launch_script = f"""#!/bin/bash
-set -e
-echo "Sourcing ROS2 base environment..."
-source /opt/ros/humble/setup.bash
-echo "Sourcing workspace: {workspace_setup}"
-source {workspace_setup}
-echo "Checking if multi_realsense package exists..."
-ros2 pkg list | grep multi_realsense || echo "WARNING: multi_realsense not found in package list"
-echo "Launching multi_realsense with params: {params_str}"
-exec ros2 launch multi_realsense multi_cameras.launch.py {params_str}
-"""
-    else:
-        camera_name = data.get('cameraName', 'test_cam')
-        serial_no = data.get('serialNo', '')
-        
-        # 验证序列号不为空
-        if not serial_no:
-            return jsonify({
-                "success": False,
-                "message": "请先检查相机并选择序列号"
-            })
-        
-        launch_script = f"""#!/bin/bash
-set -e
-echo "Sourcing ROS2 base environment..."
-source /opt/ros/humble/setup.bash
-echo "Sourcing workspace: {workspace_setup}"
-source {workspace_setup}
-echo "Checking if multi_realsense package exists..."
-ros2 pkg list | grep multi_realsense || echo "WARNING: multi_realsense not found in package list"
-echo "Launching multi_realsense..."
-exec ros2 launch multi_realsense single_camera.launch.py camera_name:={camera_name} serial_no:=\\"{serial_no}\\"
-"""
-    
+    # Quote paths and arguments once; shell quotes must not enter the serial value.
+    launch_script = ("#!/bin/bash\nset -e\n"
+                     "source /opt/ros/humble/setup.bash\n"
+                     f"source {shlex.quote(workspace_setup)}\n"
+                     "ros2 pkg prefix multi_realsense >/dev/null\n"
+                     f"exec {shlex.join(command_args)}\n")
+
     # 写入临时脚本
     with tempfile.NamedTemporaryFile(mode='w', suffix='.sh', delete=False) as f:
         f.write(launch_script)
@@ -808,6 +1055,22 @@ def camera_preview_stream():
         generate(),
         mimetype="multipart/x-mixed-replace; boundary=frame",
     )
+
+
+@app.route('/api/product/capabilities', methods=['GET'])
+def product_capabilities():
+    return jsonify({
+        "recording": (COLLECTOR_DIR / "xarm_ros2_record.py").is_file(),
+        "managed_cameras": (PROJECT_ROOT / "src" / "multi_realsense").is_dir(),
+    })
+
+
+@app.before_request
+def require_installed_product_module():
+    if request.path.startswith('/api/record/') and not (COLLECTOR_DIR / "xarm_ros2_record.py").is_file():
+        return jsonify({"success": False, "message": "当前版本未包含机械臂数据采集模块，请使用 Pro 或 Max。"}), 409
+    if request.path in ('/api/camera/check', '/api/camera/launch') and not (PROJECT_ROOT / "src" / "multi_realsense").is_dir():
+        return jsonify({"success": False, "message": "当前版本未包含多相机管理模块，请使用 Pro 或 Max。"}), 409
 
 
 @app.route('/api/record/start', methods=['POST'])
@@ -1006,7 +1269,9 @@ if __name__ == '__main__':
     logger.info(f"📁 项目根目录: {PROJECT_ROOT}")
     logger.info(f"🎮 遥操作脚本: {TELEOP_SCRIPT_DIR}")
     logger.info(f"📹 数据采集: {COLLECTOR_DIR}")
-    logger.info("🌐 访问地址: http://localhost:5000")
+    host = os.environ.get("XARM_UI_HOST", "0.0.0.0")
+    port = int(os.environ.get("XARM_UI_PORT", "5000"))
+    logger.info(f"🌐 访问地址: http://localhost:{port}")
     
     # 启动服务器
-    socketio.run(app, host='0.0.0.0', port=5000, debug=True, allow_unsafe_werkzeug=True)
+    socketio.run(app, host=host, port=port, debug=False, use_reloader=False, allow_unsafe_werkzeug=True)

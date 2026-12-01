@@ -4,13 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>XArm 控制面板</title>
-    <script
-      src="https://unpkg.com/vue@3/dist/vue.global.js"
-      onerror="
-        this.onerror = null;
-        this.src =
-          'https://cdnjs.cloudflare.com/ajax/libs/vue/3.5.13/vue.global.js';
-      "></script>
+    <script src="/static/vue.global.prod.js"></script>
     <script src="/static/socket.io.min.js"></script>
     <style>
       :root {
@@ -226,6 +220,7 @@
 
       .hero-panel-wrap {
         display: flex;
+        flex-direction: column;
         align-items: stretch;
         gap: 10px;
         min-width: 0;
@@ -1304,6 +1299,9 @@
               decoding="async" />
           </div>
           <div class="hero-panel-wrap">
+            <div id="robot-preview-panel" style="position: relative; z-index: 1; min-width: 0">
+              <div id="robot-preview-root"></div>
+            </div>
             <div class="hero-panel">
               <div class="hero-panel-top">
                 <span class="hero-panel-title">系统概览</span>
@@ -1443,9 +1441,9 @@
                       {{ iface.is_up ? '✓' : '✗' }} {{ iface.name }}
                     </strong>
                     <span
-                      :style="{ 
-                                        fontSize: '0.8em', 
-                                        padding: '2px 8px', 
+                      :style="{
+                                        fontSize: '0.8em',
+                                        padding: '2px 8px',
                                         borderRadius: '12px',
                                         background: iface.is_up ? '#d1fae5' : '#fee2e2',
                                         color: iface.is_up ? '#065f46' : '#991b1b',
@@ -1476,40 +1474,29 @@
               <select v-model="teleop.armSide">
                 <option value="right_arm">右臂 (Right Arm)</option>
                 <option value="left_arm">左臂 (Left Arm)</option>
+                <option value="dual_arm">双臂 (Dual Arm)</option>
               </select>
             </div>
 
-            <div class="form-group">
-              <label>主臂 CAN 接口</label>
-              <div style="display: flex; gap: 8px; align-items: center">
-                <select v-model="teleop.leaderCan" style="flex: 1; min-height: 48px">
-                  <option v-if="canInterfaces.length === 0" value="can0">can0</option>
-                  <option v-for="iface in canInterfaces" :key="iface.name" :value="iface.name">
-                    {{ iface.name }} {{ iface.is_up ? '(UP)' : '(DOWN)' }}
-                  </option>
+            <div v-for="side in teleopVisibleSides" :key="side">
+              <div class="form-group">
+                <label>{{ side === 'left_arm' ? '左臂' : '右臂' }}主臂 CAN 接口</label>
+                <select v-model="teleopArms[side].leaderCan" :disabled="processes['teleop_' + side]?.running || processes['teleop_' + side]?.pending || teleopBusy">
+                  <option v-if="canInterfaces.length === 0" :value="teleopArms[side].leaderCan">{{ teleopArms[side].leaderCan }}</option>
+                  <option v-for="iface in canInterfaces" :key="iface.name" :value="iface.name">{{ iface.name }} {{ iface.is_up ? '(UP)' : '(DOWN)' }}</option>
                 </select>
-                <button class="btn btn-warning" style="white-space: nowrap; padding: 10px 14px" @click="setZero(teleop.leaderCan)">
-                  <svg class="icon"><use href="#i-refresh"></use></svg>
-                  <span class="btn-label">零点</span>
-                </button>
+                <button class="btn btn-warning" @click="setZero(teleopArms[side].leaderCan)">主臂设置零点</button>
+              </div>
+              <div class="form-group">
+                <label>{{ side === 'left_arm' ? '左臂' : '右臂' }}从臂 CAN 接口</label>
+                <select v-model="teleopArms[side].followerCan" :disabled="processes['teleop_' + side]?.running || processes['teleop_' + side]?.pending || teleopBusy">
+                  <option v-if="canInterfaces.length === 0" :value="teleopArms[side].followerCan">{{ teleopArms[side].followerCan }}</option>
+                  <option v-for="iface in canInterfaces" :key="iface.name" :value="iface.name">{{ iface.name }} {{ iface.is_up ? '(UP)' : '(DOWN)' }}</option>
+                </select>
+                <button class="btn btn-warning" @click="setZero(teleopArms[side].followerCan)">从臂设置零点</button>
               </div>
             </div>
-
-            <div class="form-group">
-              <label>从臂 CAN 接口</label>
-              <div style="display: flex; gap: 8px; align-items: center">
-                <select v-model="teleop.followerCan" style="flex: 1; min-height: 48px">
-                  <option v-if="canInterfaces.length === 0" value="can1">can1</option>
-                  <option v-for="iface in canInterfaces" :key="iface.name" :value="iface.name">
-                    {{ iface.name }} {{ iface.is_up ? '(UP)' : '(DOWN)' }}
-                  </option>
-                </select>
-                <button class="btn btn-warning" style="white-space: nowrap; padding: 10px 14px" @click="setZero(teleop.followerCan)">
-                  <svg class="icon"><use href="#i-refresh"></use></svg>
-                  <span class="btn-label">零点</span>
-                </button>
-              </div>
-            </div>
+            <p aria-live="polite">左臂：{{ processes.teleop_left_arm?.pending ? '状态待确认' : (processes.teleop_left_arm?.running ? '运行中' : '未运行') }}；右臂：{{ processes.teleop_right_arm?.pending ? '状态待确认' : (processes.teleop_right_arm?.running ? '运行中' : '未运行') }}</p>
 
             <div class="form-group checkbox-group">
               <input type="checkbox" id="use-ros2" v-model="teleop.useRos2" />
@@ -1520,7 +1507,7 @@
               <button
                 class="btn btn-success"
                 @click="startTeleop"
-                :disabled="isTeleopRunning">
+                :disabled="teleopBusy || isTeleopSelectionComplete">
                 <svg class="icon">
                   <use href="#i-play"></use>
                 </svg>
@@ -1529,7 +1516,7 @@
               <button
                 class="btn btn-danger"
                 @click="stopTeleop"
-                :disabled="!isTeleopRunning">
+                :disabled="teleopBusy || !isTeleopRunning">
                 <svg class="icon">
                   <use href="#i-stop"></use>
                 </svg>
@@ -1720,6 +1707,7 @@
                 <select v-model="record.armSide">
                   <option value="right_arm">右臂 (Right Arm)</option>
                   <option value="left_arm">左臂 (Left Arm)</option>
+                  <option value="dual_arm">双臂 (Dual Arm)</option>
                 </select>
               </div>
               <div class="form-group" style="margin-bottom: 0">
@@ -1809,7 +1797,7 @@
 
               <div class="capture-preview-panel">
             <div class="multi-camera-preview">
-              <div class="multi-camera-preview-title">相机预览</div>
+              <div class="multi-camera-preview-title">相机预览 <template v-if="uiCapabilities.managed_cameras"><button class="btn btn-secondary" @click="startCameraPreview">开始 / 重连预览</button><button class="btn btn-secondary" @click="clearCameraPreview">关闭画面</button></template></div>
               <div class="multi-camera-preview-grid">
                 <div class="multi-camera-preview-cell multi-camera-preview-cell-chest">
                   <img
@@ -1887,10 +1875,13 @@
               // 遥操作配置
               teleop: {
                 armSide: "right_arm",
-                leaderCan: "can0",
-                followerCan: "can1",
                 useRos2: true,
               },
+              teleopArms: {
+                right_arm: { leaderCan: "can0", followerCan: "can1" },
+                left_arm: { leaderCan: "can2", followerCan: "can3" },
+              },
+              teleopBusy: false,
 
               // 数据采集配置
               record: {
@@ -1909,6 +1900,7 @@
                 serialLeft: "",
                 serialRight: "",
               },
+              uiCapabilities: {managed_cameras: false, recording: false},
               cameraPreview: {
                 cam_chest: "",
                 cam_wrist_left: "",
@@ -1943,9 +1935,14 @@
                 /D405/i.test(cam.name),
               );
             },
+            teleopVisibleSides() {
+              return this.teleop.armSide === "dual_arm" ? ["left_arm", "right_arm"] : [this.teleop.armSide];
+            },
             isTeleopRunning() {
-              const key = `teleop_${this.teleop.armSide}`;
-              return this.processes[key]?.running || false;
+              return this.teleopVisibleSides.some(side => this.processes[`teleop_${side}`]?.running || this.processes[`teleop_${side}`]?.pending);
+            },
+            isTeleopSelectionComplete() {
+              return this.teleopVisibleSides.every(side => this.processes[`teleop_${side}`]?.running);
             },
 
             isRecording() {
@@ -1962,13 +1959,13 @@
             },
 
             runningProcessCount() {
-              return Object.values(this.processes).filter(
-                (status) => status.running,
+              return Object.entries(this.processes).filter(
+                ([name, status]) => name !== "teleop_dual_arm" && status.running,
               ).length;
             },
 
             processCount() {
-              return Object.keys(this.processes).length;
+              return Object.keys(this.processes).filter(name => name !== "teleop_dual_arm").length;
             },
 
             canInterfacesUp() {
@@ -1994,6 +1991,7 @@
 
           mounted() {
             this.initWebSocket();
+            this.loadProductCapabilities();
             this.refreshStatus();
 
             // 定期刷新状态
@@ -2003,6 +2001,11 @@
           },
 
           methods: {
+            async loadProductCapabilities() {
+              const result = await this.apiCall("/api/product/capabilities");
+              if (result) this.uiCapabilities = result;
+            },
+
             getMultiCameraPlaceholder(role) {
               const serialMap = {
                 chest: this.camera.serialChest,
@@ -2219,6 +2222,13 @@
               const result = await this.apiCall("/api/process/status");
               if (result) {
                 this.processes = result;
+                for (const side of ["left_arm", "right_arm"]) {
+                  const config = result[`teleop_${side}`]?.config;
+                  if (result[`teleop_${side}`]?.running && config) {
+                    this.teleopArms[side].leaderCan = config.leader_can;
+                    this.teleopArms[side].followerCan = config.follower_can;
+                  }
+                }
                 if (this.isCameraStarting) {
                   const cameraStatus = result.camera_node;
                   if (!cameraStatus || cameraStatus.running !== undefined) {
@@ -2229,18 +2239,35 @@
             },
 
             async startTeleop() {
-              await this.apiCall("/api/teleop/start", "POST", {
-                arm_side: this.teleop.armSide,
-                leader_can: this.teleop.leaderCan,
-                follower_can: this.teleop.followerCan,
-                use_ros2: this.teleop.useRos2,
-              });
+              this.teleopBusy = true;
+              try {
+                const body = { arm_side: this.teleop.armSide, use_ros2: this.teleop.useRos2 };
+                if (this.teleop.armSide === "dual_arm") {
+                  Object.assign(body, {
+                    left_leader_can: this.teleopArms.left_arm.leaderCan,
+                    left_follower_can: this.teleopArms.left_arm.followerCan,
+                    right_leader_can: this.teleopArms.right_arm.leaderCan,
+                    right_follower_can: this.teleopArms.right_arm.followerCan,
+                  });
+                } else {
+                  body.leader_can = this.teleopArms[this.teleop.armSide].leaderCan;
+                  body.follower_can = this.teleopArms[this.teleop.armSide].followerCan;
+                }
+                await this.apiCall("/api/teleop/start", "POST", body);
+              } finally {
+                await this.refreshStatus();
+                this.teleopBusy = false;
+              }
             },
 
             async stopTeleop() {
-              await this.apiCall("/api/teleop/stop", "POST", {
-                arm_side: this.teleop.armSide,
-              });
+              this.teleopBusy = true;
+              try {
+                await this.apiCall("/api/teleop/stop", "POST", { arm_side: this.teleop.armSide });
+              } finally {
+                await this.refreshStatus();
+                this.teleopBusy = false;
+              }
             },
 
             async startRecording() {
@@ -2406,8 +2433,9 @@
               if (this.camera.serialChest) cameraNames.push("cam_chest");
               if (this.camera.serialLeft) cameraNames.push("cam_wrist_left");
               if (this.camera.serialRight) cameraNames.push("cam_wrist_right");
+              if (!this.uiCapabilities.managed_cameras) return;
               if (cameraNames.length === 0) {
-                return;
+                cameraNames.push("cam_chest", "cam_wrist_left", "cam_wrist_right");
               }
 
               const result = await this.apiCall("/api/camera/preview/start", "POST", {
@@ -2511,5 +2539,6 @@
         }).mount("#app");
       }
     </script>
+    <script type="module" src="/static/robot-preview/viewer.js"></script>
   </body>
 </html>
