@@ -48,7 +48,7 @@ if [[ -d "$SDK_ROOT/lib/$(uname -m)" ]]; then
 else
     SDK_LIB_DIR="$SDK_ROOT/lib"
 fi
-CONFIG_DIR="$SCRIPT_DIR/config"
+CONFIG_DIR="${XARM_TELEOP_CONFIG_DIR:-}"
 ROS_DISTRO_NAME="${ROS_DISTRO:-humble}"
 ROS_SETUP="/opt/ros/$ROS_DISTRO_NAME/setup.bash"
 
@@ -63,6 +63,10 @@ HOME_POSITION=""
 shift 4 || true
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --config-dir)
+            CONFIG_DIR="${2:?missing config directory}"
+            shift 2
+            ;;
         --home)
             HOME_POSITION="$2"
             shift 2

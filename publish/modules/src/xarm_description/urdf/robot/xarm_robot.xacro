@@ -12,6 +12,7 @@
             body_kinematics
             body_kinematics_link
             ee_kinematics_link
+            camera_mass_sign:=0
             parent:='world'
             xyz:='0 0 0'
             rpy:='0 0 0'
@@ -39,6 +40,10 @@
             single_side:='right'
             "
             >
+    <xacro:property name="hand_inertials" value="${xacro.load_yaml('$(find xarm_description)/config/hand/xarm_hand/inertials.yaml')}"/>
+    <xacro:property name="selected_hand_inertials"
+      value="${dict(hand_inertials, hand=dict(hand_inertials['hand'], mass=hand_inertials['hand']['mass'] + camera_mass_sign * 0.050)) if camera_mass_sign else hand_inertials}"/>
+
 
     <xacro:include filename="$(find xarm_description)/urdf/arm/xarm_macro.xacro" />
     <xacro:include filename="$(find xarm_description)/urdf/arm/xarm_arm.xacro" />
@@ -119,7 +124,7 @@
                 arm_prefix="left_"
                 ee_type="${ee_type}"
                 ee_kinematics_link="${xacro.load_yaml('$(find xarm_description)/config/hand/xarm_hand/kinematics_link.yaml')}"
-                ee_inertials="${xacro.load_yaml('$(find xarm_description)/config/hand/xarm_hand/inertials.yaml')}"
+                ee_inertials="${selected_hand_inertials}"
                 rpy_ee="$(arg rpy_ee)"
                 xyz_ee="$(arg xyz_ee)"
                 parent_frame_z_offset="${-kinematics['joint7']['kinematic']['z']}"
@@ -133,7 +138,7 @@
                 arm_prefix="right_"
                 ee_type="${ee_type}"
                 ee_kinematics_link="${xacro.load_yaml('$(find xarm_description)/config/hand/xarm_hand/kinematics_link.yaml')}"
-                ee_inertials="${xacro.load_yaml('$(find xarm_description)/config/hand/xarm_hand/inertials.yaml')}"
+                ee_inertials="${selected_hand_inertials}"
                 rpy_ee="$(arg rpy_ee)"
                 xyz_ee="$(arg xyz_ee)"
                 parent_frame_z_offset="${-kinematics['joint7']['kinematic']['z']}"
@@ -187,6 +192,7 @@
             fake_sensor_commands="${fake_sensor_commands}"
             hand="${hand}"
             bimanual="false"
+            single_side="${single_side}"
             can_fd="${can_fd}"/>
         </xacro:if>
 
@@ -203,7 +209,7 @@
             arm_prefix="${arm_prefix_modified}"
             ee_type="${ee_type}"
             ee_kinematics_link="${xacro.load_yaml('$(find xarm_description)/config/hand/xarm_hand/kinematics_link.yaml')}"
-            ee_inertials="${xacro.load_yaml('$(find xarm_description)/config/hand/xarm_hand/inertials.yaml')}"
+            ee_inertials="${selected_hand_inertials}"
             rpy_ee="$(arg rpy_ee)"
             xyz_ee="$(arg xyz_ee)"
             parent_frame_z_offset="${-kinematics['joint7']['kinematic']['z'] if connection == 'xarm_link7' else 0}"

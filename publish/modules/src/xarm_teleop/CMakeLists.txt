@@ -148,6 +148,17 @@ elseif(EXISTS "${_PREBUILT_LIB}")
 else()
   message(FATAL_ERROR "[xarm_teleop] 找不到内部源码也找不到预编译库，无法构建。")
 endif()
+# The x86-64 plaintext bundle has a separate dynamics library.
+if(NOT EXISTS "${_INTERNAL_CTRL}")
+  get_target_property(_teleop_imported_path xarm_teleop_lib IMPORTED_LOCATION)
+  get_filename_component(_teleop_imported_dir "${_teleop_imported_path}" DIRECTORY)
+  set(_teleop_dynamics "${_teleop_imported_dir}/libxarm_dynamics.so")
+  if(EXISTS "${_teleop_dynamics}")
+    target_link_libraries(xarm_teleop_lib INTERFACE "${_teleop_dynamics}")
+    install(FILES "${_teleop_dynamics}" DESTINATION lib)
+  endif()
+endif()
+
 # -----------------------------
 # Executables (SDK-only, no internal headers)
 # -----------------------------
@@ -261,9 +272,11 @@ install(
   FILES_MATCHING
   PATTERN "*.yaml"
   PATTERN "*.yml"
+  PATTERN "teleop_model.urdf"
 )
 
 # Install script files
+install(PROGRAMS start_xarm_teleop.sh DESTINATION share/${PROJECT_NAME})
 install(
   DIRECTORY script/
   DESTINATION share/${PROJECT_NAME}/script

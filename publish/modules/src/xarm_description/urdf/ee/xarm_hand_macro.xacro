@@ -8,15 +8,15 @@
     </xacro:unless>
     <xacro:if value="${name in ee_inertials}">
       <xacro:property name="link_inertials" value="${ee_inertials[name]}" lazy_eval="false" />
-      <xacro:property name="xyz" value="${link_inertials.origin.x} ${link_inertials.origin.y} ${link_inertials.origin.z}" />
-      <xacro:property name="rpy" value="${link_inertials.origin.roll} ${link_inertials.origin.pitch} ${link_inertials.origin.yaw}" />
+      <xacro:property name="xyz" value="${link_inertials['origin']['x']} ${link_inertials['origin']['y']} ${link_inertials['origin']['z']}" />
+      <xacro:property name="rpy" value="${link_inertials['origin']['roll']} ${link_inertials['origin']['pitch']} ${link_inertials['origin']['yaw']}" />
       <inertial>
         <origin xyz="${xyz}" rpy="${rpy}" />
-        <mass value="${link_inertials.mass}" />
+        <mass value="${link_inertials['mass']}" />
         <xacro:if value="${'inertia' in link_inertials}">
-          <xacro:property name="I" value="${link_inertials.inertia}" />
-          <inertia ixx="${I.xx}" ixy="${I.xy}" ixz="${I.xz}"
-                   iyy="${I.yy}" iyz="${I.yz}" izz="${I.zz}" />
+          <xacro:property name="I" value="${link_inertials['inertia']}" />
+          <inertia ixx="${I['xx']}" ixy="${I['xy']}" ixz="${I['xz']}"
+                   iyy="${I['yy']}" iyz="${I['yz']}" izz="${I['zz']}" />
         </xacro:if>
       </inertial>
     </xacro:if>

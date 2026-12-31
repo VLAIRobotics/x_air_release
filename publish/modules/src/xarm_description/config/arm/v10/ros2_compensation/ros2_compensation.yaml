@@ -1,0 +1,35 @@
+# ROS2 位置模式配置。重力辨识和动态摩擦默认关闭。
+wrist_camera: false
+inertial_baseline_has_camera: false
+left:
+  gravity_enabled: false
+  friction_enabled: true
+  friction_model: teleop_joint
+  gravity_scale: 1.0
+  friction_scale: 1.0
+  friction_joint_enable: [0, 1, 1, 1, 1, 1, 1]
+  friction_joint_scale: [0.40, 0.20, 0.20, 0.20, 0.25, 0.25, 0.15]
+  max_extra_nm: 2.0
+  model:
+    gain: []
+    bias_nm: []
+    zero_offset_rad: []
+    friction_fc_nm: [0.306, 0.306, 0.4, 0.166, 0.05, 0.093, 0.172]
+    friction_fv_nm_s_rad: [0.063, 0.063, 0.604, 0.813, 0.029, 0.072, 0.084]
+    friction_k_s_rad: [28.417, 28.417, 29.065, 130.038, 151.771, 242.287, 7.888]
+right:
+  gravity_enabled: false
+  friction_enabled: true
+  friction_model: teleop_joint
+  gravity_scale: 1.0
+  friction_scale: 1.0
+  friction_joint_enable: [0, 1, 1, 1, 1, 1, 1]
+  friction_joint_scale: [0.40, 0.20, 0.20, 0.20, 0.25, 0.25, 0.15]
+  max_extra_nm: 2.0
+  model:
+    gain: []
+    bias_nm: []
+    zero_offset_rad: []
+    friction_fc_nm: [0.306, 0.306, 0.4, 0.166, 0.05, 0.093, 0.172]
+    friction_fv_nm_s_rad: [0.063, 0.063, 0.604, 0.813, 0.029, 0.072, 0.084]
+    friction_k_s_rad: [28.417, 28.417, 29.065, 130.038, 151.771, 242.287, 7.888]

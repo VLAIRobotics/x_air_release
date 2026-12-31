@@ -1,3 +1,4 @@
+#include "../src/teleop_friction/friction_compensation.hpp"
 // All SDK entrypoints are test stubs: no CAN socket or motor can be accessed.
 #include <algorithm>
 #include <array>
@@ -14,6 +15,7 @@ using Ret = hardware_interface::return_type;
 using Callback = hardware_interface::CallbackReturn;
 std::array<xarm_sdk_mit_param_t,7> sent{};
 double measured=0.3;
+float measured_velocity=0;
 double joint1_override=std::numeric_limits<double>::quiet_NaN();
 int transmissions=0,enables=0,disables=0;
 bool fail_read=false;
@@ -56,7 +58,7 @@ int xarm_sdk_disable_all(xarm_sdk_handle_t){++disables;return 0;}
 int xarm_sdk_set_callback_mode_state_all(xarm_sdk_handle_t){return 0;}
 int xarm_sdk_refresh_all(xarm_sdk_handle_t){return fail_read?-4:0;}
 int xarm_sdk_recv_all(xarm_sdk_handle_t,int){return 0;}
-int xarm_sdk_get_arm_joint_states(xarm_sdk_handle_t,xarm_sdk_joint_state_t* s,int n){for(int j=0;j<n;++j)s[j]={static_cast<float>(j==0 && std::isfinite(joint1_override)?joint1_override:measured),0,0};return 0;}
+int xarm_sdk_get_arm_joint_states(xarm_sdk_handle_t,xarm_sdk_joint_state_t* s,int n){for(int j=0;j<n;++j)s[j]={static_cast<float>(j==0 && std::isfinite(joint1_override)?joint1_override:measured),measured_velocity,0};return 0;}
 int xarm_sdk_get_gripper_state(xarm_sdk_handle_t,xarm_sdk_joint_state_t* s){*s={0,0,0};return 0;}
 int xarm_sdk_arm_mit_control(xarm_sdk_handle_t,const xarm_sdk_mit_param_t* p,int n){require(n==7,"DOF");std::copy_n(p,n,sent.begin());++transmissions;return 0;}
 int xarm_sdk_gripper_mit_control(xarm_sdk_handle_t,const xarm_sdk_mit_param_t*){return 0;}
@@ -112,5 +114,51 @@ int main(){try{
  require(right.on_activate(state)==Callback::SUCCESS,"perfect J1 lower extension rejected");
  require(right.write(t,dt)==Ret::OK,"right write");close(sent[0].pos,-1.69,"right J1 range not updated");
  joint1_override=std::numeric_limits<double>::quiet_NaN();
+ // Compare the exact MIT torque at the SDK boundary with and without correction.
+ HW baseline;
+ require(baseline.on_init(info())==Callback::SUCCESS,"baseline init");
+ require(baseline.read(t,dt)==Ret::OK && baseline.write(t,dt)==Ret::OK,"baseline");
+ const auto base_torques=sent;
+ auto tuned=info();
+ auto& params=tuned.hardware_parameters;
+ params["gravity_scale"]="0.5";
+ params["friction_scale"]="0.25";
+ params["max_extra_nm"]="2";
+ params["gravity_gain"]="1 1 1 1 1 1 1";
+ params["gravity_bias"]="0.4 0.4 0.4 0.4 0.4 0.4 0.4";
+ params["gravity_offset"]="0 0 0 0 0 0 0";
+ params["friction_fc"]="0 0 0 0 0 0 0";
+ params["friction_fv"]="0.8 0.8 0.8 0.8 0.8 0.8 0.8";
+ params["friction_k"]="1 1 1 1 1 1 1";
+ params["friction_joint_enable"]="0 1 1 1 1 1 1";
+ params["friction_joint_scale"]="0.40 0.20 0.20 0.20 0.25 0.25 0.15";
+ const std::array<double,7> friction_joint{0.,.20,.20,.20,.25,.25,.15};
+ HW adjusted;
+ require(adjusted.on_init(tuned)==Callback::SUCCESS,"compensation parameters rejected");
+ measured_velocity=0.5;
+ require(adjusted.read(t,dt)==Ret::OK && adjusted.write(t,dt)==Ret::OK,"compensated position");
+ for(size_t j=0;j<sent.size();++j)
+  close(sent[j].torque,base_torques[j].torque+0.2+0.1*friction_joint[j],"position compensation is missing or double counted");
+ auto joint_model=tuned;
+ joint_model.hardware_parameters["friction_model"]="teleop_joint";
+ joint_model.hardware_parameters["friction_scale"]="1";
+ HW teleop_friction;
+ require(teleop_friction.on_init(joint_model)==Callback::SUCCESS,"joint friction model rejected");
+ std::array<bool,3> wrist_stopped{};
+ using namespace xarm_dynamics::friction_compensation;
+ for(double v : {0.0, 0.05, 0.5, -0.5}) {
+  measured_velocity=v;
+  require(teleop_friction.read(t,dt)==Ret::OK && teleop_friction.write(t,dt)==Ret::OK,
+          "joint friction position write");
+  for(size_t j=0;j<sent.size();++j) {
+   const double friction=calculate_arm_friction(j,v,joint_config(j,j!=0,friction_joint[j]),
+                                                {0,1,0.8,0},false,wrist_stopped);
+   close(sent[j].torque,base_torques[j].torque+0.2+friction,"joint friction SDK torque");
+  }
+ }
+ require(adjusted.perform_command_mode_switch(keys("effort"),keys("position"))==Ret::OK,"compensated effort switch");
+ set_commands(adjusted,"effort",0.35);
+ require(adjusted.write(t,dt)==Ret::OK,"compensated effort write");
+ for(const auto& p:sent)close(p.torque,0.35,"hardware compensated effort command twice");
  std::cout<<"startup hold, mode transitions, zero target, invalid feedback, hand gravity and torque ownership: PASS\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

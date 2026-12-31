@@ -1,5 +1,6 @@
 <?xml version="1.0"?>
 <robot xmlns:xacro="http://www.ros.org/wiki/xacro">
+  <xacro:include filename="$(find xarm_description)/urdf/ros2_control/position_compensation.xacro"/>
 
 <xacro:macro name="xarm_bimanual_ros2_control"
          params="arm_type
@@ -25,6 +26,7 @@
             <plugin>xarm_hardware/XArm_v10HW</plugin>
             <param name="can_interface">${left_can_interface}</param>
             <param name="arm_prefix">${left_arm_prefix}</param>
+            <xacro:position_compensation side="${'left'}"/>
             <param name="hand">${hand}</param>
             <param name="can_fd">${can_fd}</param>
           </xacro:unless>
@@ -76,6 +78,7 @@
             <plugin>xarm_hardware/XArm_v10HW</plugin>
             <param name="can_interface">${right_can_interface}</param>
             <param name="arm_prefix">${right_arm_prefix}</param>
+            <xacro:position_compensation side="${'right'}"/>
             <param name="hand">${hand}</param>
             <param name="can_fd">${can_fd}</param>
           </xacro:unless>

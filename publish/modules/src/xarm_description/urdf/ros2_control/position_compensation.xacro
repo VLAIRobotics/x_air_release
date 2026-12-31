@@ -1,0 +1,31 @@
+<?xml version="1.0"?>
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro">
+  <xacro:macro name="position_compensation" params="side">
+    <xacro:property name="ros2_compensation_file" value="$(optenv XARM_ROS2_COMPENSATION_FILE)"/>
+    <xacro:property name="config" value="${xacro.load_yaml(ros2_compensation_file or '$(find xarm_description)/config/arm/v10/ros2_compensation/ros2_compensation.yaml')[side]}"/>
+    <xacro:property name="gravity_scale" value="${config['gravity_scale'] if config['gravity_enabled'] else 0.0}"/>
+    <xacro:property name="friction_scale" value="${config['friction_scale'] if config['friction_enabled'] else 0.0}"/>
+    <param name="gravity_scale">${gravity_scale}</param>
+    <param name="friction_scale">${friction_scale}</param>
+    <param name="max_extra_nm">${config['max_extra_nm']}</param>
+    <xacro:if value="${gravity_scale != 0 or friction_scale != 0}">
+      <xacro:property name="model" value="${config['model']}"/>
+      <xacro:if value="${gravity_scale != 0}">
+        <param name="gravity_gain">${' '.join(map(str, model['gain']))}</param>
+        <param name="gravity_bias">${' '.join(map(str, model['bias_nm']))}</param>
+        <param name="gravity_offset">${' '.join(map(str, model.get('zero_offset_rad', [0]*7)))}</param>
+      </xacro:if>
+      <xacro:if value="${friction_scale != 0}">
+        <xacro:if value="${len(model['friction_fc_nm']) != 7 or len(model['friction_fv_nm_s_rad']) != 7 or len(model['friction_k_s_rad']) != 7}">
+          <xacro:property name="invalid_friction" lazy_eval="false" value='${xacro.fatal("Friction compensation requires seven coefficients in each array for " + side)}'/>
+        </xacro:if>
+        <param name="friction_model">${config.get('friction_model', 'tanh')}</param>
+        <param name="friction_fc">${' '.join(map(str, model['friction_fc_nm']))}</param>
+        <param name="friction_fv">${' '.join(map(str, model['friction_fv_nm_s_rad']))}</param>
+        <param name="friction_joint_enable">${' '.join(map(str, config.get('friction_joint_enable', [1]*7)))}</param>
+        <param name="friction_joint_scale">${' '.join(map(str, config.get('friction_joint_scale', [1]*7)))}</param>
+        <param name="friction_k">${' '.join(map(str, model['friction_k_s_rad']))}</param>
+      </xacro:if>
+    </xacro:if>
+  </xacro:macro>
+</robot>

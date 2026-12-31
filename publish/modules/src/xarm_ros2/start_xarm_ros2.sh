@@ -17,6 +17,7 @@ SCENE="control"
 CONTROLLER="joint_trajectory_controller"
 RVIZ="false"
 DRY_RUN=false
+COMPENSATION_FILE=""
 EXTRA=()
 usage() {
   cat <<'EOF'
@@ -28,6 +29,7 @@ usage() {
   rviz:=true|false               基础控制的显示开关；MoveIt 固定开启
   can_interface:=can0 single_side:=left|right  单臂必填
   right_can_interface:=... left_can_interface:=... 双臂真机必填
+  compensation_file:=PATH        启动时读取指定的重力/摩擦补偿 YAML
   --dry-run                     只打印启动命令，不连接设备
 MoveIt 当前只支持 bimanual + trajectory；左右臂分别规划。
 EOF
@@ -46,6 +48,10 @@ for arg in "$@"; do
     controller:=position) CONTROLLER="forward_position_controller" ;;
     controller:=*) fail "$arg" ;;
     use_fake_hardware:=*|robot_controller:=*|start_rviz:=*) fail "已移除旧参数 $arg；请使用 hardware、controller、rviz" ;;
+    compensation_file:=*)
+      COMPENSATION_FILE="${arg#*:=}"
+      [[ -n "$COMPENSATION_FILE" ]] || fail "compensation_file 不能为空"
+      ;;
     rviz:=*) RVIZ="${arg#*:=}" ;;
     can_interface:=*|single_side:=*|right_can_interface:=*|left_can_interface:=*|arm_type:=*|description_package:=*|description_file:=*|runtime_config_package:=*|controllers_file:=*) EXTRA+=("$arg") ;;
     *:=*) fail "未知或不支持的参数 $arg；使用 --help 查看帮助" ;;
@@ -90,6 +96,12 @@ else
   fi
 fi
 CMD+=("arm_type:=v10" "robot_controller:=$CONTROLLER" "${EXTRA[@]}")
+if [[ -n "$COMPENSATION_FILE" ]]; then
+  [[ -f "$COMPENSATION_FILE" && -r "$COMPENSATION_FILE" ]] || fail "无法读取补偿文件 $COMPENSATION_FILE"
+  COMPENSATION_FILE=$(realpath -e -- "$COMPENSATION_FILE")
+  export XARM_ROS2_COMPENSATION_FILE="$COMPENSATION_FILE"
+  echo "ROS 2 补偿配置: $COMPENSATION_FILE"
+fi
 if "$DRY_RUN"; then
   printf '%q ' "${CMD[@]}"
   printf '\n'

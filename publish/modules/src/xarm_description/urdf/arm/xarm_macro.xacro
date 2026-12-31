@@ -9,13 +9,13 @@
       <xacro:property name="I" value="${inertials[name]}" lazy_eval="false" />
       <inertial>
         <origin
-          xyz="${I.origin.x} ${reflect * I.origin.y} ${I.origin.z}"
-          rpy="${I.origin.roll} ${I.origin.pitch} ${I.origin.yaw}" />
-        <mass value="${I.mass}" />
+          xyz="${I['origin']['x']} ${reflect * I['origin']['y']} ${I['origin']['z']}"
+          rpy="${I['origin']['roll']} ${I['origin']['pitch']} ${I['origin']['yaw']}" />
+        <mass value="${I['mass']}" />
         <xacro:if value="${'inertia' in I}">
-          <xacro:property name="inert" value="${I.inertia}" />
-          <inertia ixx="${inert.xx}" ixy="${inert.xy}" ixz="${inert.xz}"
-                   iyy="${inert.yy}" iyz="${inert.yz}" izz="${inert.zz}" />
+          <xacro:property name="inert" value="${I['inertia']}" />
+          <inertia ixx="${inert['xx']}" ixy="${inert['xy']}" ixz="${inert['xz']}"
+                   iyy="${inert['yy']}" iyz="${inert['yz']}" izz="${inert['zz']}" />
         </xacro:if>
       </inertial>
     </xacro:if>

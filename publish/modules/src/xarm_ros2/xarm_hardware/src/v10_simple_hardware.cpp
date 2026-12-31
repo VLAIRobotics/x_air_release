@@ -14,11 +14,13 @@
 
 #include "xarm_hardware/v10_simple_hardware.hpp"
 #include "xarm_hardware/command_mode_switch.hpp"
+#include "teleop_friction/friction_compensation.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <sstream>
 #include <cctype>
 #include <chrono>
 #include <thread>
@@ -67,6 +69,63 @@ XArm_v10HW::~XArm_v10HW() {
 }
 
 bool XArm_v10HW::parse_config(const hardware_interface::HardwareInfo& info) {
+  auto scalar = [&](const char* key, double& value) {
+    auto param = info.hardware_parameters.find(key);
+    if (param == info.hardware_parameters.end()) {value = 0.0; return true;}
+    std::istringstream input(param->second);
+    std::string extra;
+    return (input >> value) && std::isfinite(value) && !(input >> extra);
+  };
+  auto vector = [&](const char* key, auto& values) {
+    auto param = info.hardware_parameters.find(key);
+    if (param == info.hardware_parameters.end()) return false;
+    std::istringstream input(param->second);
+    for (double& value : values) {
+      if (!(input >> value) || !std::isfinite(value)) return false;
+    }
+    std::string extra;
+    return !(input >> extra);
+  };
+  if (!scalar("gravity_scale", gravity_scale_) || gravity_scale_ < 0 || gravity_scale_ > 1 ||
+      !scalar("friction_scale", friction_scale_) || friction_scale_ < 0 || friction_scale_ > 1 ||
+      !scalar("max_extra_nm", max_extra_nm_) || max_extra_nm_ < 0 ||
+      ((gravity_scale_ > 0 || friction_scale_ > 0) && max_extra_nm_ <= 0) ||
+      (gravity_scale_ > 0 && (!vector("gravity_gain", gravity_gain_) ||
+       !vector("gravity_bias", gravity_bias_) || !vector("gravity_offset", gravity_offset_) ||
+       std::any_of(gravity_gain_.begin(), gravity_gain_.end(), [](double x) {return x <= 0;}))) ||
+      (friction_scale_ > 0 && (!vector("friction_fc", friction_fc_) ||
+       !vector("friction_fv", friction_fv_) || !vector("friction_k", friction_k_) ||
+       std::any_of(friction_fc_.begin(), friction_fc_.end(), [](double x) {return x < 0;}) ||
+       std::any_of(friction_fv_.begin(), friction_fv_.end(), [](double x) {return x < 0;}) ||
+       std::any_of(friction_k_.begin(), friction_k_.end(), [](double x) {return x < 0;})))) {
+    RCLCPP_ERROR(rclcpp::get_logger("XArm_v10HW"), "Invalid ROS2 position compensation parameters");
+    return false;
+  }
+  const auto friction_model = info.hardware_parameters.find("friction_model");
+  teleop_joint_friction_ = false;
+  if (friction_model != info.hardware_parameters.end()) {
+    if (friction_model->second == "teleop_joint")
+      teleop_joint_friction_ = true;
+    else if (friction_model->second != "tanh") {
+      RCLCPP_ERROR(rclcpp::get_logger("XArm_v10HW"), "Unknown friction_model");
+      return false;
+    }
+  }
+  friction_joint_multiplier_.fill(1.0);
+  if (friction_scale_ > 0) {
+    std::array<double, ARM_DOF> enable, scale;
+    enable.fill(1.0);
+    scale.fill(1.0);
+    if ((info.hardware_parameters.count("friction_joint_enable") &&
+         !vector("friction_joint_enable", enable)) ||
+        (info.hardware_parameters.count("friction_joint_scale") &&
+         !vector("friction_joint_scale", scale))) return false;
+    for (size_t i = 0; i < ARM_DOF; ++i) {
+      if ((enable[i] != 0.0 && enable[i] != 1.0) || scale[i] < 0.0 || scale[i] > 1.0)
+        return false;
+      friction_joint_multiplier_[i] = enable[i] * scale[i];
+    }
+  }
   // Parse CAN interface (default: can0)
   auto it = info.hardware_parameters.find("can_interface");
   can_interface_ = (it != info.hardware_parameters.end()) ? it->second : "can0";
@@ -396,6 +455,7 @@ hardware_interface::return_type XArm_v10HW::perform_command_mode_switch(
 
 hardware_interface::CallbackReturn XArm_v10HW::on_activate(
     const rclcpp_lifecycle::State& /*previous_state*/) {
+  wrist_friction_stopped_.fill(false);
   RCLCPP_INFO(rclcpp::get_logger("XArm_v10HW"), "Activating XArm V10...");
   if (!sdk_call_ok(xarm_sdk_set_callback_mode_state_all(sdk_handle_),
                    "xarm_sdk_set_callback_mode_state_all")) {
@@ -519,6 +579,12 @@ hardware_interface::return_type XArm_v10HW::write(
     if (gravity_solver_->JntToGravity(gravity_q_, gravity_torques_) < 0)
       return hardware_interface::return_type::ERROR;
   }
+  if (position_mode && gravity_scale_ > 0) {
+    if (!gravity_solver_) return hardware_interface::return_type::ERROR;
+    for (size_t i = 0; i < ARM_DOF; ++i) gravity_q_(i) = pos_states_[i] + gravity_offset_[i];
+    if (gravity_solver_->JntToGravity(gravity_q_, corrected_gravity_) < 0)
+      return hardware_interface::return_type::ERROR;
+  }
   for (size_t i = 0; i < ARM_DOF; ++i) {
     if (control_modes_[i] == hardware_interface::HW_IF_EFFORT) {
       // The effort controller owns torque; do not add gravity a second time.
@@ -528,7 +594,28 @@ hardware_interface::return_type XArm_v10HW::write(
       if (std::isnan(pos_commands_[i])) pos_commands_[i] = pos_states_[i];
       if (!std::isfinite(pos_commands_[i])) return hardware_interface::return_type::ERROR;
       const double position = std::clamp(pos_commands_[i], position_limits_[i].lower, position_limits_[i].upper);
-      const double torque = tau_commands_[i] + gravity_torques_(i);
+      double correction = 0.0;
+      if (gravity_scale_ > 0)
+        correction += gravity_scale_ *
+          (gravity_gain_[i] * corrected_gravity_(i) + gravity_bias_[i] - gravity_torques_(i));
+      if (friction_scale_ > 0 && friction_joint_multiplier_[i] > 0) {
+        const double velocity = vel_states_[i];
+        if (!std::isfinite(velocity)) return hardware_interface::return_type::ERROR;
+        const double scale = friction_scale_ * friction_joint_multiplier_[i];
+        if (teleop_joint_friction_) {
+          using namespace xarm_dynamics::friction_compensation;
+          // ROS 2 position control tracks a commanded pose, like the teleop follower.
+          correction += calculate_arm_friction(i, velocity, joint_config(i, true, scale),
+            {friction_fc_[i], friction_k_[i], friction_fv_[i], 0.0},
+            false, wrist_friction_stopped_);
+        } else {
+          correction += scale * (friction_fv_[i] * velocity +
+            friction_fc_[i] * std::tanh(friction_k_[i] * velocity));
+        }
+      }
+      if (!std::isfinite(correction)) return hardware_interface::return_type::ERROR;
+      const double torque = tau_commands_[i] + gravity_torques_(i) +
+        std::clamp(correction, -max_extra_nm_, max_extra_nm_);
       if (!std::isfinite(torque)) return hardware_interface::return_type::ERROR;
       arm_commands_[i] = {static_cast<float>(position), static_cast<float>(vel_commands_[i]),
           static_cast<float>(DEFAULT_KP[i]), static_cast<float>(DEFAULT_KD[i]), static_cast<float>(torque)};

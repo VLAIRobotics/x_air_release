@@ -161,6 +161,13 @@ class XArm_v10HW : public hardware_interface::SystemInterface {
   std::array<xarm_sdk_joint_state_t, ARM_DOF> arm_feedback_{};
   std::array<xarm_sdk_mit_param_t, ARM_DOF> arm_commands_{};
   KDL::JntArray gravity_q_{ARM_DOF};
+  KDL::JntArray corrected_gravity_{ARM_DOF};
+  double gravity_scale_{0.0}, friction_scale_{0.0}, max_extra_nm_{0.0};
+  std::array<double, ARM_DOF> gravity_gain_{}, gravity_bias_{}, gravity_offset_{};
+  std::array<double, ARM_DOF> friction_fc_{}, friction_fv_{}, friction_k_{};
+  std::array<double, ARM_DOF> friction_joint_multiplier_{};
+  bool teleop_joint_friction_{false};
+  std::array<bool, 3> wrist_friction_stopped_{};
   KDL::JntArray gravity_torques_{ARM_DOF};
   // 等待本轮查询回复的固定窗口（微秒）；0 可恢复旧的非阻塞读取。
   int feedback_wait_us_{2500};

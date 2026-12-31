@@ -51,11 +51,22 @@
 
   <xacro:arg name="single_side" default="right" />
 
+  <xacro:property name="ros2_compensation_file" value="$(optenv XARM_ROS2_COMPENSATION_FILE)"/>
+  <xacro:property name="model_config" value="${xacro.load_yaml(ros2_compensation_file or '$(find xarm_description)/config/arm/v10/ros2_compensation/ros2_compensation.yaml')}"/>
+  <xacro:property name="arm_inertials" value="${xacro.load_yaml('$(find xarm_description)/config/arm/v10/inertials.yaml')}"/>
+  <xacro:property name="camera_mass_sign" value="${int(model_config['wrist_camera']) - int(model_config.get('inertial_baseline_has_camera', False))}"/>
+  <xacro:property name="camera_arm_inertials"
+    value="${dict(arm_inertials,
+      link4=dict(arm_inertials['link4'], mass=arm_inertials['link4']['mass'] + camera_mass_sign * 0.020),
+      link6=dict(arm_inertials['link6'], mass=arm_inertials['link6']['mass'] + camera_mass_sign * 0.090),
+      link7=dict(arm_inertials['link7'], mass=arm_inertials['link7']['mass'] + camera_mass_sign * 0.060))}"/>
+
   <xacro:xarm_robot
   arm_type="v10"
   body_type="v10"
   joint_limits="${xacro.load_yaml('$(find xarm_description)/config//arm/v10/joint_limits.yaml')}"
-  inertials="${xacro.load_yaml('$(find xarm_description)/config/arm/v10/inertials.yaml')}"
+  inertials="${camera_arm_inertials if camera_mass_sign else arm_inertials}"
+  camera_mass_sign="${camera_mass_sign}"
   kinematics="${xacro.load_yaml('$(find xarm_description)/config/arm/v10/kinematics.yaml')}"
   kinematics_link="${xacro.load_yaml('$(find xarm_description)/config/arm/v10/kinematics_link.yaml')}"
   kinematics_offset="${xacro.load_yaml('$(find xarm_description)/config/arm/v10/kinematics_offset.yaml')}"

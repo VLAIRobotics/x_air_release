@@ -1,10 +1,23 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Resolve explicit config independently of positional CAN and --home arguments.
+config_arg="${XARM_TELEOP_CONFIG_DIR:-}"
+dry_run=false
+positional=()
+while (( $# )); do
+    case "$1" in
+        --config-dir) config_arg="${2:?missing config directory}"; shift ;;
+        config_dir:=*) config_arg="${1#config_dir:=}" ;;
+        --dry-run) dry_run=true ;;
+        *) positional+=("$1") ;;
+    esac
+    shift
+done
+set -- "${positional[@]}"
 ARM_SIDE=${1:-right_arm}
 LEADER_CAN_IF=${2:-}
 FOLLOWER_CAN_IF=${3:-}
-ARM_TYPE="v10"
 HOME_ARGS=()
 
 # 收集第 4 个参数起的 --home 选项
@@ -36,7 +49,16 @@ fi
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 PKG_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
+resolver="$PKG_ROOT/launch/teleop.launch.py"
+if $dry_run; then
+    exec python3 "$resolver" --config-dir "$config_arg" --dry-run
+fi
+CONFIG_DIR=$(python3 "$resolver" --config-dir "$config_arg")
+
 WS_DIR=$(cd "$PKG_ROOT/../.." && pwd)
+if [[ "$PKG_ROOT" == */install/xarm_teleop/share/xarm_teleop ]]; then
+    WS_DIR=$(cd "$PKG_ROOT/../../../.." && pwd)
+fi
 PKG_PARENT2=$(cd "$PKG_ROOT/../.." 2>/dev/null && pwd || true)
 PREBUILT_CANDIDATE_A="$WS_DIR/prebuilt/xarm_teleop"
 PREBUILT_CANDIDATE_B="$WS_DIR"
@@ -77,14 +99,8 @@ add_ld_path() {
 add_sdk_root() {
     local root="$1"
     local lib_dir="$root/lib"
-    local arch_lib_dir="$root/lib/$(uname -m)"
-    # Check arch-specific subdir first (published SDK layout), then flat (source layout)
-    if [[ -f "$arch_lib_dir/libxarm_can_sdk.so" ]]; then
-        if [[ ! -f "$arch_lib_dir/libxarm_can_sdk.so.1" ]]; then
-            ln -sf libxarm_can_sdk.so "$arch_lib_dir/libxarm_can_sdk.so.1"
-        fi
-        add_ld_path "$arch_lib_dir"
-    elif [[ -f "$lib_dir/libxarm_can_sdk.so" ]]; then
+    if [[ -d "$lib_dir/$(uname -m)" ]]; then lib_dir="$lib_dir/$(uname -m)"; fi
+    if [[ -f "$lib_dir/libxarm_can_sdk.so" ]]; then
         if [[ ! -f "$lib_dir/libxarm_can_sdk.so.1" ]]; then
             ln -sf libxarm_can_sdk.so "$lib_dir/libxarm_can_sdk.so.1"
         fi
@@ -97,6 +113,8 @@ add_ld_path "$WS_DIR/install/xarm_teleop/lib"
 add_ld_path "$PREBUILT_CANDIDATE_A/lib"
 add_ld_path "$PREBUILT_CANDIDATE_B/lib"
 add_ld_path "$PREBUILT_CANDIDATE_C/lib"
+add_sdk_root "$WS_DIR/src/xarm_can/sdk/package"
+add_sdk_root "$WS_DIR/../xarm_can/package"
 add_sdk_root "$SOURCE_SDK_ROOT_A"
 add_sdk_root "$SOURCE_SDK_ROOT_B"
 if [[ -n "$PUBLISH_SDK_ROOT_A" ]]; then
@@ -122,60 +140,6 @@ if [[ -z "$BIN_PATH" ]]; then
     exit 1
 fi
 
-CONFIG_DIR=""
-for p in \
-    "$WS_DIR/install/xarm_teleop/share/xarm_teleop/config" \
-    "$PREBUILT_CANDIDATE_A/share/xarm_teleop/config" \
-    "$PREBUILT_CANDIDATE_B/share/xarm_teleop/config" \
-    "$PREBUILT_CANDIDATE_C/share/xarm_teleop/config" \
-    "$PKG_ROOT/config"; do
-    if [[ -d "$p" ]]; then
-        CONFIG_DIR="$p"
-        break
-    fi
-done
-if [[ -z "$CONFIG_DIR" ]]; then
-    echo "[ERROR] config directory not found."
-    exit 1
-fi
-
-XACRO_PATH=""
-for p in \
-    "$WS_DIR/src/xarm_description/urdf/robot/${ARM_TYPE}.urdf.xacro" \
-    "$WS_DIR/install/xarm_description/share/xarm_description/urdf/robot/${ARM_TYPE}.urdf.xacro" \
-    "$MODULES_ROOT_CANDIDATE/src/xarm_description/urdf/robot/${ARM_TYPE}.urdf.xacro"; do
-    if [[ -f "$p" ]]; then
-        XACRO_PATH="$p"
-        break
-    fi
-done
-if [[ -z "$XACRO_PATH" ]]; then
-    echo "[ERROR] xacro not found: ${ARM_TYPE}.urdf.xacro"
-    exit 1
-fi
-
-TMPDIR=$(mktemp -d /tmp/xarm_teleop_unilateral_XXXXXX)
-trap 'rm -rf "$TMPDIR"' EXIT
-
-LEADER_URDF_PATH="$TMPDIR/${ARM_TYPE}_leader.urdf"
-FOLLOWER_URDF_PATH="$TMPDIR/${ARM_TYPE}_follower.urdf"
-
-
-# Check xarm_description package
-if [ ! -d "$WS_DIR/src/xarm_description" ]; then
-    echo "[ERROR] Could not find package: $WS_DIR/src/xarm_description" >&2
-    echo "Please make sure to clone xarm_description into $WS_DIR/src/" >&2
-    exit 1
-fi
-
-# Check xacro
-if [ ! -f "$XACRO_PATH" ]; then
-    echo "[ERROR] Could not find ${XACRO_FILE} under $WS_DIR/src/xarm_description/urdf/robot/" >&2
-    exit 1
-fi
-
-# ================================
-
 # Check binary
 if [ ! -f "$BIN_PATH" ]; then
     echo "[ERROR] Compiled binary not found at: $BIN_PATH"
@@ -191,18 +155,25 @@ if [ ! -x "$BIN_PATH" ]; then
 fi
 
 # Source ROS 2
-# shellcheck source=/dev/null
 set +u
-source "$WS_DIR/install/setup.bash"
+# shellcheck source=/dev/null
+if [[ -f "$WS_DIR/install/setup.bash" ]]; then source "$WS_DIR/install/setup.bash"; fi
 set -u
 
-# Generate URDFs
-echo "[INFO] Generating URDFs using xacro..."
-xacro "$XACRO_PATH" bimanual:=true -o "$LEADER_URDF_PATH"
-cp "$LEADER_URDF_PATH" "$FOLLOWER_URDF_PATH"
-
-echo "[INFO] Launching unilateral control..."
+# 在 ROS 环境加载完毕后，优先使用与安装版可执行文件配套的控制库。
+if [[ "$BIN_PATH" == "$WS_DIR/install/xarm_teleop/lib/xarm_teleop/unilateral_control" ]]; then
+    add_ld_path "$WS_DIR/install/xarm_teleop/lib"
+fi
+add_ld_path "$PREBUILT_CANDIDATE_A/lib/$(uname -m)"
+add_ld_path "$WS_DIR/src/xarm_teleop/prebuilt/xarm_teleop/lib/$(uname -m)"
+add_sdk_root "$WS_DIR/../xarm_can/package"
+echo "[INFO] Launching unilateral control: $BIN_PATH"
+model_dir=$(mktemp -d)
+MODEL_PATH="$model_dir/teleop_model.urdf"
+trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$model_dir"' EXIT
+python3 "$resolver" --config-dir "$CONFIG_DIR" --model-out "$MODEL_PATH"
+CONFIG_DIR="$model_dir/runtime_config"
 "$BIN_PATH" \
-    "$LEADER_URDF_PATH" "$FOLLOWER_URDF_PATH" \
+    "$MODEL_PATH" "$MODEL_PATH" \
     "$ARM_SIDE" "$LEADER_CAN_IF" "$FOLLOWER_CAN_IF" \
     "$CONFIG_DIR" "${HOME_ARGS[@]+"${HOME_ARGS[@]}"}"
