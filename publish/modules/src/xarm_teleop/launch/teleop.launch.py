@@ -73,7 +73,7 @@ def resolve_config(explicit=""):
         workspace / "share/xarm_teleop/config",
         package / "config",
     ]
-    if not explicit and os.uname().machine == "x86_64":
+    if not explicit and os.uname().machine in ("x86_64", "aarch64"):
         candidates = [folder / "plaintext" for folder in candidates] + candidates
     required = ("leader.yaml", "follower.yaml")
     for folder in candidates:
@@ -83,7 +83,7 @@ def resolve_config(explicit=""):
 
 
 def generate_model(folder, output):
-    if os.uname().machine != "x86_64" and (folder / "teleop_model.urdf").is_file():
+    if os.uname().machine not in ("x86_64", "aarch64") and (folder / "teleop_model.urdf").is_file():
         shutil.copyfile(folder / "teleop_model.urdf", output)
         runtime_config = output.parent / "runtime_config"
         runtime_config.mkdir(mode=0o700)

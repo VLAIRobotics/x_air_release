@@ -148,7 +148,7 @@ elseif(EXISTS "${_PREBUILT_LIB}")
 else()
   message(FATAL_ERROR "[xarm_teleop] 找不到内部源码也找不到预编译库，无法构建。")
 endif()
-# The x86-64 plaintext bundle has a separate dynamics library.
+# Plaintext prebuilt bundles have a separate dynamics library.
 if(NOT EXISTS "${_INTERNAL_CTRL}")
   get_target_property(_teleop_imported_path xarm_teleop_lib IMPORTED_LOCATION)
   get_filename_component(_teleop_imported_dir "${_teleop_imported_path}" DIRECTORY)
